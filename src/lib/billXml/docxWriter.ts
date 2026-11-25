@@ -1,5 +1,5 @@
 import { strToU8, zipSync } from "fflate";
-import type { BillBlock, BillParagraph, BillRun, BillTable, ParsedBill } from "./types";
+import type { BillBlock, BillChangeMark, BillParagraph, BillRun, BillTable, ParsedBill } from "./types";
 
 const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -23,9 +23,40 @@ export function serializeBillToDocxBytes(
   bill: ParsedBill,
   options: { revisionDate?: string } = {},
 ): Uint8Array {
+  // Kept lean on purpose: the Revise SDK's import time scales with element and
+  // attribute count (H.R. 1's redline went from 9.7MB to a fraction of that).
+  // No w:date unless asked for, no bookmarks, rvse:group only when a change
+  // spans several w:ins/w:del elements, xml:space only where spaces need it.
   const isoDate = options.revisionDate ?? new Date().toISOString();
+  const dateAttr = options.revisionDate ? ` w:date="${escXml(options.revisionDate)}"` : "";
   let revId = 0;
-  let bookmarkId = 0;
+
+  // How many w:ins/w:del elements each change produces (consecutive runs of one
+  // change share an element), to know which ones need rvse:group to stay one change.
+  const wrapperCount = new Map<string, number>();
+  const countWrappers = (blocks: BillBlock[]) => {
+    for (const block of blocks) {
+      if (block.type === "table") {
+        for (const row of block.rows) for (const cell of row.cells) countWrappers(cell.blocks);
+        continue;
+      }
+      if (block.paragraphChange) {
+        wrapperCount.set(block.paragraphChange.id, (wrapperCount.get(block.paragraphChange.id) ?? 0) + 1);
+      }
+      let prevId: string | undefined;
+      for (const run of block.runs) {
+        const id = run.change?.id;
+        if (id && id !== prevId) wrapperCount.set(id, (wrapperCount.get(id) ?? 0) + 1);
+        prevId = id;
+      }
+    }
+  };
+  countWrappers(bill.blocks);
+  const changeAttrs = (change: BillChangeMark): string => {
+    const author = escXml(change.author || "U.S. Congress");
+    const group = (wrapperCount.get(change.id) ?? 0) > 1 ? ` rvse:group="${escXml(change.id)}"` : "";
+    return ` w:id="${++revId}" w:author="${author}"${dateAttr}${group}`;
+  };
   const rels: Array<{ id: string; target: string }> = [];
   const relByUrl = new Map<string, string>();
 
@@ -54,40 +85,40 @@ export function serializeBillToDocxBytes(
     const lines = text.split("\n");
     return lines
       .map((line, idx) => {
-        const piece = line.length
-          ? `<${tag} xml:space="preserve">${escXml(line)}</${tag}>`
-          : "";
+        // xml:space="preserve" only matters for leading/trailing or repeated spaces.
+        const space = /^\s|\s$|\s\s/.test(line) ? ' xml:space="preserve"' : "";
+        const piece = line.length ? `<${tag}${space}>${escXml(line)}</${tag}>` : "";
         return idx > 0 ? `<w:br/>${piece}` : piece;
       })
       .join("");
   };
 
+  /** One run, without its change wrapper (see renderRuns). */
   const renderRun = (run: BillRun): string => {
     const rPr = renderRunProps(run);
     const isDelete = run.change?.kind === "delete";
     const inner = `<w:r>${rPr}${renderTextContent(run.text, isDelete)}</w:r>`;
-
-    let wrapped = inner;
     if (run.link && /^https?:\/\//i.test(run.link)) {
-      const rId = registerLink(run.link);
-      wrapped = `<w:hyperlink r:id="${rId}">${inner}</w:hyperlink>`;
+      return `<w:hyperlink r:id="${registerLink(run.link)}">${inner}</w:hyperlink>`;
     }
+    return inner;
+  };
 
-    if (run.change) {
-      const id = ++revId;
-      const author = escXml(run.change.author || "U.S. Congress");
-      const group = escXml(run.change.id);
-      const tag = run.change.kind === "insert" ? "w:ins" : "w:del";
-      wrapped = `<${tag} w:id="${id}" w:author="${author}" w:date="${escXml(isoDate)}" rvse:group="${group}">${wrapped}</${tag}>`;
+  /** Runs, with consecutive runs of the same change sharing one w:ins/w:del. */
+  const renderRuns = (runs: BillRun[]): string => {
+    let out = "";
+    for (let i = 0; i < runs.length; ) {
+      const change = runs[i].change;
+      if (!change) {
+        out += renderRun(runs[i++]);
+        continue;
+      }
+      let inner = "";
+      while (i < runs.length && runs[i].change?.id === change.id) inner += renderRun(runs[i++]);
+      const tag = change.kind === "insert" ? "w:ins" : "w:del";
+      out += `<${tag}${changeAttrs(change)}>${inner}</${tag}>`;
     }
-
-    if (run.bookmark) {
-      const bmId = ++bookmarkId;
-      const bmName = escXml(run.bookmark.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 40));
-      wrapped = `<w:bookmarkStart w:id="${bmId}" w:name="${bmName}"/>${wrapped}<w:bookmarkEnd w:id="${bmId}"/>`;
-    }
-
-    return wrapped;
+    return out;
   };
 
   const renderParagraph = (p: BillParagraph): string => {
@@ -98,8 +129,6 @@ export function serializeBillToDocxBytes(
     } else if (p.heading === 2) {
       pPrParts.push('<w:pStyle w:val="Heading2"/>');
       pPrParts.push("<w:keepNext/>");
-    } else {
-      pPrParts.push('<w:pStyle w:val="Normal"/>');
     }
 
     if (p.align && p.align !== "left") {
@@ -113,17 +142,12 @@ export function serializeBillToDocxBytes(
     }
 
     if (p.paragraphChange) {
-      const id = ++revId;
-      const author = escXml(p.paragraphChange.author || "U.S. Congress");
-      const group = escXml(p.paragraphChange.id);
       const tag = p.paragraphChange.kind === "insert" ? "w:ins" : "w:del";
-      pPrParts.push(
-        `<w:rPr><${tag} w:id="${id}" w:author="${author}" w:date="${escXml(isoDate)}" rvse:group="${group}"/></w:rPr>`,
-      );
+      pPrParts.push(`<w:rPr><${tag}${changeAttrs(p.paragraphChange)}/></w:rPr>`);
     }
 
     const pPr = pPrParts.length ? `<w:pPr>${pPrParts.join("")}</w:pPr>` : "";
-    const content = p.runs.map(renderRun).join("");
+    const content = renderRuns(p.runs);
     return `<w:p>${pPr}${content}</w:p>`;
   };
 

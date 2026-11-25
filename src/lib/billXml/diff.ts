@@ -18,8 +18,23 @@ interface Token {
   marks: Omit<BillRun, "text" | "change">;
 }
 
+// Per-block memo slots for the diff, stored under private symbols: much faster
+// than WeakMap lookups in this hot path, and invisible to JSON.stringify (the
+// compare result is cached as JSON) and to object spreads.
+const PLAIN_TEXT = Symbol("plainText");
+const NORMALIZED_KEY = Symbol("normalizedKey");
+const RESEGMENT_KEY = Symbol("resegmentKey");
+type Memo = { [PLAIN_TEXT]?: string; [NORMALIZED_KEY]?: string; [RESEGMENT_KEY]?: string };
+
+/** Concatenated run text, memoized per paragraph object (asked for repeatedly by the diff). */
 function paragraphPlainText(p: BillParagraph): string {
-  return p.runs.map((r) => r.text).join("");
+  const memo = p as BillParagraph & Memo;
+  let text = memo[PLAIN_TEXT];
+  if (text === undefined) {
+    text = p.runs.length === 1 ? p.runs[0].text : p.runs.map((r) => r.text).join("");
+    memo[PLAIN_TEXT] = text;
+  }
+  return text;
 }
 
 function blockPlainText(b: BillBlock): string {
@@ -34,23 +49,106 @@ function blockPlainText(b: BillBlock): string {
 }
 
 function normalizeForMatch(text: string): string {
+  // Most bill text already has single spaces: skip the regex when there's
+  // nothing to collapse or trim.
+  if (!/\s\s|[\t\n\r\f\v\u00a0\u2000-\u200a\u2028\u2029\u3000]|^\s|\s$/.test(text)) return text;
   return text.replace(/\s+/g, " ").trim();
 }
 
-function tokenizeWordsForSimilarity(text: string): Set<string> {
-  const words = text.toLowerCase().match(/[a-z0-9]+/g);
-  return new Set(words ?? []);
+/**
+ * A paragraph's vocabulary as sorted, unique word ids (words are interned to
+ * integers once per diff). Similarity is then a two-pointer intersection over
+ * typed arrays instead of hashing strings into Sets, the diff's former hot spot.
+ */
+type WordSet = Int32Array;
+
+function makeWordSetter(): (text: string) => WordSet {
+  let buf = new Int32Array(512);
+  return (text) => {
+    // One pass over char codes: each [A-Za-z0-9] run is hashed (FNV-1a over
+    // lowercased codes) straight into an int, with no substrings or Map
+    // lookups. Same tokens as /[a-z0-9]+/g on the lowercased text; a 32-bit
+    // hash collision only nudges a similarity score.
+    let count = 0;
+    let h = 0;
+    let inWord = false;
+    const len = text.length;
+    for (let k = 0; k <= len; k++) {
+      let c = k < len ? text.charCodeAt(k) : 32;
+      if (c >= 65 && c <= 90) c += 32;
+      if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) {
+        if (!inWord) {
+          h = 0x811c9dc5;
+          inWord = true;
+        }
+        h = Math.imul(h ^ c, 0x01000193);
+      } else if (inWord) {
+        if (count === buf.length) {
+          const bigger = new Int32Array(buf.length * 2);
+          bigger.set(buf);
+          buf = bigger;
+        }
+        buf[count++] = h;
+        inWord = false;
+      }
+    }
+    if (count === 0) return new Int32Array(0);
+    const ids = buf.slice(0, count);
+    ids.sort();
+    let n = 0;
+    for (let k = 0; k < ids.length; k++) if (k === 0 || ids[k] !== ids[k - 1]) ids[n++] = ids[k];
+    return ids.subarray(0, n);
+  };
 }
 
-function wordSimilarity(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 && b.size === 0) return 1;
-  if (a.size === 0 || b.size === 0) return 0;
-  let intersection = 0;
-  const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
-  for (const w of smaller) {
-    if (larger.has(w)) intersection++;
+/**
+ * Dice similarity if it reaches `threshold`, else -1. Same result as
+ * wordSimilarity for pairs that qualify, but stops as soon as the shared
+ * count can no longer reach the required overlap: most cells in the pairing
+ * table are hopeless pairs, and this is the diff's hottest loop.
+ */
+function similarityAtLeast(a: WordSet, b: WordSet, threshold: number): number {
+  const la = a.length;
+  const lb = b.length;
+  if (la === 0 || lb === 0) return la === lb ? 1 : -1;
+  const need = (threshold * (la + lb)) / 2;
+  if (Math.min(la, lb) < need) return -1;
+  let i = 0;
+  let j = 0;
+  let inter = 0;
+  while (i < la && j < lb) {
+    if (inter + Math.min(la - i, lb - j) < need) return -1;
+    const x = a[i];
+    const y = b[j];
+    if (x === y) {
+      inter++;
+      i++;
+      j++;
+    } else if (x < y) i++;
+    else j++;
   }
-  return (2 * intersection) / (a.size + b.size);
+  const sim = (2 * inter) / (la + lb);
+  return sim >= threshold ? sim : -1;
+}
+
+/** Dice coefficient of two sorted unique id arrays. */
+function wordSimilarity(a: WordSet, b: WordSet): number {
+  if (a.length === 0 && b.length === 0) return 1;
+  if (a.length === 0 || b.length === 0) return 0;
+  let i = 0;
+  let j = 0;
+  let intersection = 0;
+  while (i < a.length && j < b.length) {
+    const x = a[i];
+    const y = b[j];
+    if (x === y) {
+      intersection++;
+      i++;
+      j++;
+    } else if (x < y) i++;
+    else j++;
+  }
+  return (2 * intersection) / (a.length + b.length);
 }
 
 function tokenizeRuns(runs: BillRun[]): Token[] {
@@ -60,12 +158,10 @@ function tokenizeRuns(runs: BillRun[]): Token[] {
     const parts = text.match(/\s+|[^\s\w]+|\w+/g);
     if (!parts) continue;
     for (const part of parts) {
-      tokens.push({
-        raw: part,
-        norm: /^\s+$/.test(part) ? " " : part,
-        isSpace: /^\s+$/.test(part),
-        marks,
-      });
+      // The regex splits whitespace runs from everything else, so the first
+      // character tells which kind of token this is.
+      const isSpace = /\s/.test(part[0]);
+      tokens.push({ raw: part, norm: isSpace ? " " : part, isSpace, marks });
     }
   }
   return tokens;
@@ -75,11 +171,10 @@ function tokenizeRuns(runs: BillRun[]): Token[] {
  * Standard LCS index pairs on two string arrays with prefix/suffix trimming.
  * Falls back to hash-anchored greedy matching if arrays exceed `maxPairs`.
  */
-function alignSequences(
-  a: string[],
-  b: string[],
-  maxPairs: number,
-): Array<[number, number]> {
+/** Token or block-key sequence: strings, compared with === in the LCS. */
+type Seq = readonly string[];
+
+function alignSequences(a: Seq, b: Seq, maxPairs: number): Array<[number, number]> {
   let start = 0;
   const minLen = Math.min(a.length, b.length);
   while (start < minLen && a[start] === b[start]) start++;
@@ -108,7 +203,11 @@ function alignSequences(
   }
 
   let middle: Array<[number, number]>;
-  if (midA.length * midB.length <= maxPairs) {
+  const cells = midA.length * midB.length;
+  const myers = cells > 4096 && cells <= maxPairs ? myersLcs(midA, midB) : null;
+  if (myers) {
+    middle = myers.map(([i, j]) => [i + start, j + start]);
+  } else if (cells <= maxPairs) {
     middle = lcsDp(midA, midB).map(([i, j]) => [i + start, j + start]);
   } else {
     // Unique-anchor patience-style fallback for huge sequences.
@@ -121,7 +220,70 @@ function alignSequences(
   return [...prefix, ...middle, ...suffix];
 }
 
-function lcsDp(a: string[], b: string[]): Array<[number, number]> {
+/**
+ * Myers O((N+M)·D) diff, returning the matched index pairs of a longest common
+ * subsequence. Paired paragraphs differ by a few edits, so D is small and this
+ * explores a thin band instead of the full N×M table. Gives up (null) when the
+ * inputs turn out too different, so the caller can fall back.
+ */
+function myersLcs(a: Seq, b: Seq): Array<[number, number]> | null {
+  const n = a.length;
+  const m = b.length;
+  const max = n + m;
+  // Past this many edits the band is no longer thin; the DP is just as good.
+  const maxD = Math.min(max, Math.max(64, Math.ceil(Math.sqrt(n * m))));
+  const off = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= maxD && found < 0; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x =
+        k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) {
+        x++;
+        y++;
+      }
+      v[off + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+  }
+  if (found < 0) return null;
+
+  // Backtrack through the saved frontiers (trace[d] = state before step d).
+  const pairs: Array<[number, number]> = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const frame = trace[d];
+    const at = (k: number) => frame[k + d + 1];
+    const k = x - y;
+    const prevK = k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+    const prevX = at(prevK);
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      pairs.push([x - 1, y - 1]);
+      x--;
+      y--;
+    }
+    x = prevX;
+    y = prevY;
+  }
+  while (x > 0 && y > 0) {
+    pairs.push([x - 1, y - 1]);
+    x--;
+    y--;
+  }
+  pairs.reverse();
+  return pairs;
+}
+
+function lcsDp(a: Seq, b: Seq): Array<[number, number]> {
   const n = a.length;
   const m = b.length;
   const stride = m + 1;
@@ -164,8 +326,8 @@ function lcsDp(a: string[], b: string[]): Array<[number, number]> {
  * Lets us diff 3,000+ paragraph omnibus bills cleanly in <150ms.
  */
 function anchorAlign(
-  a: string[],
-  b: string[],
+  a: Seq,
+  b: Seq,
   maxPairs: number,
   depth = 0,
 ): Array<[number, number]> {
@@ -386,7 +548,7 @@ function diffParagraphRuns(
   before: BillParagraph,
   after: BillParagraph,
   nextChangeId: () => string,
-  author?: string,
+  author: string | undefined,
 ): BillParagraph {
   const beforeTokens = tokenizeRuns(before.runs);
   const afterTokens = tokenizeRuns(after.runs);
@@ -397,11 +559,7 @@ function diffParagraphRuns(
     MAX_WORD_DP_PAIRS,
   );
 
-  const spans = semanticCleanup(
-    spansFromPairs(pairs, beforeTokens.length, afterTokens.length),
-    beforeTokens,
-    afterTokens,
-  );
+  const spans = semanticCleanup(spansFromPairs(pairs, beforeTokens.length, afterTokens.length), beforeTokens, afterTokens);
 
   const out: BillRun[] = [];
   for (const span of spans) {
@@ -502,8 +660,13 @@ export function diffBillBlocks(
   const prefix = options.idPrefix ?? "diff";
   const nextId = () => `${prefix}-${++seq}`;
 
-  const keysA = before.map((b) => normalizeForMatch(blockPlainText(b)));
-  const keysB = after.map((b) => normalizeForMatch(blockPlainText(b)));
+  const toWordSet = makeWordSetter();
+  // Each block reaches diffGapPairs at most once, so no memo is needed.
+  const wordsOf = (b: BillBlock): WordSet | null =>
+    b.type === "paragraph" ? toWordSet(paragraphPlainText(b)) : null;
+
+  const keysA = before.map(blockKey);
+  const keysB = after.map(blockKey);
 
   const anchors = alignSequences(keysA, keysB, MAX_DP_PAIRS);
   const result: BillBlock[] = [];
@@ -544,16 +707,8 @@ export function diffBillBlocks(
     }
 
     // For bounded gaps of paragraphs, pair best word-overlap paragraphs monotonically.
-    const aWordSets = aSlice.map((b) =>
-      b.type === "paragraph"
-        ? tokenizeWordsForSimilarity(paragraphPlainText(b))
-        : null,
-    );
-    const bWordSets = bSlice.map((b) =>
-      b.type === "paragraph"
-        ? tokenizeWordsForSimilarity(paragraphPlainText(b))
-        : null,
-    );
+    const aWordSets = aSlice.map(wordsOf);
+    const bWordSets = bSlice.map(wordsOf);
 
     const paired = pairSimilarParagraphs(aSlice, bSlice, aWordSets, bWordSets);
     let ai = 0;
@@ -600,8 +755,36 @@ export function diffBillBlocks(
 const MAX_RESEGMENT_SPAN = 8;
 
 /** Whitespace-free text, so "following:" + "“Sec." equals "following: “Sec.". */
+/** normalizeForMatch(blockPlainText(block)), memoized per block object. */
+function blockKey(block: BillBlock): string {
+  const memo = block as BillBlock & Memo;
+  let key = memo[NORMALIZED_KEY];
+  if (key === undefined) {
+    key = normalizeForMatch(blockPlainText(block));
+    memo[NORMALIZED_KEY] = key;
+  }
+  return key;
+}
+
 function resegmentKey(block: BillBlock): string | null {
-  return block.type === "paragraph" ? paragraphPlainText(block).replace(/\s+/g, "") : null;
+  if (block.type !== "paragraph") return null;
+  // The normalized key has whitespace collapsed to single spaces already.
+  const memo = block as BillBlock & Memo;
+  let key = memo[RESEGMENT_KEY];
+  if (key === undefined) {
+    key = blockKey(block).replaceAll(" ", "");
+    memo[RESEGMENT_KEY] = key;
+  }
+  return key;
+}
+
+/** First `len` non-space characters of the normalized key (cheap candidate bucket). */
+function resegmentPrefix(block: BillBlock, len: number): string | null {
+  if (block.type !== "paragraph") return null;
+  const key = blockKey(block);
+  let out = "";
+  for (let k = 0; k < key.length && out.length < len; k++) if (key.charCodeAt(k) !== 32) out += key[k];
+  return out;
 }
 
 /**
@@ -615,16 +798,17 @@ function findResegmentedGroups(
   aSlice: BillBlock[],
   bSlice: BillBlock[],
 ): Array<{ aStart: number; aEnd: number; bStart: number; bEnd: number }> {
-  const aKeys = aSlice.map(resegmentKey);
-  const bKeys = bSlice.map(resegmentKey);
+  // Full whitespace-free keys are built lazily: candidates are found by prefix.
+  const aKeys = { get: (i: number) => resegmentKey(aSlice[i]) };
+  const bKeys = { get: (j: number) => resegmentKey(bSlice[j]) };
   const groups: Array<{ aStart: number; aEnd: number; bStart: number; bEnd: number }> = [];
 
   // Index b paragraphs by a short prefix so candidate starting points are cheap to find.
   const PREFIX = 12;
   const bByPrefix = new Map<string, number[]>();
-  bKeys.forEach((k, j) => {
-    if (!k) return;
-    const p = k.slice(0, PREFIX);
+  bSlice.forEach((block, j) => {
+    const p = resegmentPrefix(block, PREFIX);
+    if (!p) return;
     const list = bByPrefix.get(p);
     if (list) list.push(j);
     else bByPrefix.set(p, [j]);
@@ -632,20 +816,22 @@ function findResegmentedGroups(
 
   let minJ = 0;
   for (let i = 0; i < aSlice.length; i++) {
-    const ak = aKeys[i];
-    if (!ak) continue;
-    const candidates = (bByPrefix.get(ak.slice(0, PREFIX)) ?? []).filter((j) => j >= minJ);
+    const aPrefix = resegmentPrefix(aSlice[i], PREFIX);
+    if (!aPrefix) continue;
+    const candidates = bByPrefix.get(aPrefix);
+    if (!candidates) continue;
     for (const j of candidates) {
+      if (j < minJ) continue;
       // Two-pointer walk: extend whichever side is shorter while one is a prefix of the other.
       let ia = i + 1;
       let jb = j + 1;
-      let sa = ak;
-      let sb = bKeys[j]!;
+      let sa = aKeys.get(i)!;
+      let sb = bKeys.get(j)!;
       while (sa !== sb && ia - i <= MAX_RESEGMENT_SPAN && jb - j <= MAX_RESEGMENT_SPAN) {
-        if (sa.length < sb.length && sb.startsWith(sa) && ia < aSlice.length && aKeys[ia]) {
-          sa += aKeys[ia++];
-        } else if (sb.length < sa.length && sa.startsWith(sb) && jb < bSlice.length && bKeys[jb]) {
-          sb += bKeys[jb++];
+        if (sa.length < sb.length && sb.startsWith(sa) && ia < aSlice.length && aKeys.get(ia)) {
+          sa += aKeys.get(ia++)!;
+        } else if (sb.length < sa.length && sa.startsWith(sb) && jb < bSlice.length && bKeys.get(jb)) {
+          sb += bKeys.get(jb++)!;
         } else {
           break;
         }
@@ -678,18 +864,18 @@ const MAX_PAIRING_DP_CELLS = 40_000;
 function pairLargeGap(
   aSlice: BillBlock[],
   bSlice: BillBlock[],
-  aSets: Array<Set<string> | null>,
-  bSets: Array<Set<string> | null>,
+  aSets: Array<WordSet | null>,
+  bSets: Array<WordSet | null>,
   threshold: number,
 ): Array<[number, number]> {
   const n = aSlice.length;
   const m = bSlice.length;
 
   // Document frequency of each word across the after side.
-  const df = new Map<string, number>();
+  const df = new Map<number, number>();
   for (const set of bSets) if (set) for (const w of set) df.set(w, (df.get(w) ?? 0) + 1);
   const RARE_DF = Math.max(12, Math.ceil(m * 0.01));
-  const index = new Map<string, number[]>();
+  const index = new Map<number, number[]>();
   bSets.forEach((set, j) => {
     if (!set) return;
     for (const w of set) {
@@ -702,24 +888,58 @@ function pairLargeGap(
 
   const candidates: Array<[number, number]> = [];
   const TOP_K = 6;
+  // Shared-rare-word counts per after-paragraph, reused across rows (typed
+  // array + list of touched slots instead of a Map per paragraph).
+  const hits = new Int32Array(m);
+  const touched = new Int32Array(m);
+  const topJ = new Int32Array(TOP_K);
+  const topHits = new Int32Array(TOP_K);
   for (let i = 0; i < n; i++) {
     const aSet = aSets[i];
     if (!aSet) continue;
-    const hits = new Map<number, number>();
-    for (const w of aSet) {
-      const list = index.get(w);
+    let nTouched = 0;
+    for (let k = 0; k < aSet.length; k++) {
+      const list = index.get(aSet[k]);
       if (!list) continue;
-      for (const j of list) hits.set(j, (hits.get(j) ?? 0) + 1);
+      for (let q = 0; q < list.length; q++) {
+        const j = list[q];
+        if (hits[j]++ === 0) touched[nTouched++] = j;
+      }
     }
-    if (hits.size === 0) continue;
-    const top = [...hits.entries()].sort((x, y) => y[1] - x[1]).slice(0, TOP_K);
+    if (nTouched === 0) continue;
+    // Partial selection of the TOP_K most-hit candidates (first-seen wins ties).
+    let nTop = 0;
+    for (let t = 0; t < nTouched; t++) {
+      const j = touched[t];
+      const h = hits[j];
+      hits[j] = 0;
+      if (nTop < TOP_K) {
+        let p = nTop++;
+        while (p > 0 && topHits[p - 1] < h) {
+          topHits[p] = topHits[p - 1];
+          topJ[p] = topJ[p - 1];
+          p--;
+        }
+        topHits[p] = h;
+        topJ[p] = j;
+      } else if (h > topHits[TOP_K - 1]) {
+        let p = TOP_K - 1;
+        while (p > 0 && topHits[p - 1] < h) {
+          topHits[p] = topHits[p - 1];
+          topJ[p] = topJ[p - 1];
+          p--;
+        }
+        topHits[p] = h;
+        topJ[p] = j;
+      }
+    }
     let bestJ = -1;
     let bestScore = threshold;
-    for (const [j] of top) {
-      const score = wordSimilarity(aSet, bSets[j]!);
+    for (let t = 0; t < nTop; t++) {
+      const score = wordSimilarity(aSet, bSets[topJ[t]]!);
       if (score > bestScore) {
         bestScore = score;
-        bestJ = j;
+        bestJ = topJ[t];
       }
     }
     if (bestJ !== -1) candidates.push([i, bestJ]);
@@ -755,8 +975,8 @@ function pairLargeGap(
 function pairSimilarParagraphs(
   aSlice: BillBlock[],
   bSlice: BillBlock[],
-  aSets: Array<Set<string> | null>,
-  bSets: Array<Set<string> | null>,
+  aSets: Array<WordSet | null>,
+  bSets: Array<WordSet | null>,
 ): Array<[number, number]> {
   const n = aSlice.length;
   const m = bSlice.length;
@@ -786,9 +1006,14 @@ function pairSimilarParagraphs(
         dir = 3;
       }
       const bSet = bSets[j];
-      if (aSet && bSet) {
-        const sim = wordSimilarity(aSet, bSet);
-        if (sim >= THRESHOLD) {
+      // Size bound first (Dice ≤ 2·min/(|a|+|b|)), inline: most cells stop here.
+      if (
+        aSet &&
+        bSet &&
+        2 * (aSet.length < bSet.length ? aSet.length : bSet.length) >= THRESHOLD * (aSet.length + bSet.length)
+      ) {
+        const sim = similarityAtLeast(aSet, bSet, THRESHOLD);
+        if (sim >= 0) {
           const cand = sim + dp[nextRow + j + 1];
           if (cand > best) {
             best = cand;

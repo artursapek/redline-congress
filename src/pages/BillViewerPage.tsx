@@ -36,6 +36,13 @@ import { compareParsedBills, resolveBillRevisions } from "../lib/billXml/diff";
 import { serializeBillToDocxBlob } from "../lib/billXml/docxWriter";
 import { parseCongressionalXml } from "../lib/billXml/parser";
 import type { BillSectionRef, ParsedBill } from "../lib/billXml/types";
+import {
+  diffCacheKey,
+  docCacheKey,
+  getCachedJson,
+  prefetchCachedDoc,
+  putCachedJson,
+} from "../lib/docCache";
 import { useDiffStyle } from "../lib/diffStyle";
 import { getInitialData } from "../lib/initialData";
 import { useTheme } from "../lib/theme";
@@ -114,8 +121,13 @@ function encodeAnchorHash(
   return `#${sectionSlug ?? ""}~${rangeToken}`;
 }
 
+// The editor bundle (Revise SDK, several MB) is loaded lazily, but started as
+// soon as a bill page mounts so it downloads and parses in parallel with the
+// bill fetch and diff instead of after them. import() is memoized by the module
+// system, so lazy() below reuses the same load.
+const loadCanvasModule = () => import("../components/ReviseBillCanvas");
 const ReviseBillCanvas = lazy(() =>
-  import("../components/ReviseBillCanvas").then((m) => ({
+  loadCanvasModule().then((m) => ({
     default: m.ReviseBillCanvas,
   })),
 );
@@ -311,6 +323,25 @@ export const BillViewerPage: React.FC = () => {
         let finalParsed: ParsedBill;
         let key: string;
 
+        // Repeat visit: the comparison was computed before (it never changes),
+        // and if the editor's converted document is cached too, no .docx is needed.
+        const plannedKey =
+          selection.mode === "compare"
+            ? `${bill.id}:${selection.from}..${selection.to}`
+            : `${bill.id}:${selection.version}`;
+        const [cachedDiff, editorCached] = await Promise.all([
+          getCachedJson<ParsedBill>(diffCacheKey(plannedKey)),
+          prefetchCachedDoc(docCacheKey(plannedKey)).then(Boolean),
+        ]);
+        if (cancelled) return;
+        if (cachedDiff) {
+          setParsedBill(cachedDiff);
+          setDocxBlob(editorCached ? null : serializeBillToDocxBlob(cachedDiff));
+          setDocKey(plannedKey);
+          setLoadingStage(null);
+          return;
+        }
+
         if (selection.mode === "single") {
           setLoadingStage(
             `Fetching official ${selection.version.toUpperCase()} bill text from GovInfo…`,
@@ -365,6 +396,9 @@ export const BillViewerPage: React.FC = () => {
         setDocxBlob(blob);
         setDocKey(key);
         setLoadingStage(null);
+        // Save the comparison for next time, off the critical path.
+        const toCache = finalParsed;
+        window.setTimeout(() => void putCachedJson(diffCacheKey(key), toCache), 2500);
       } catch (err) {
         if (cancelled) return;
         setRenderError(
@@ -384,14 +418,64 @@ export const BillViewerPage: React.FC = () => {
     editorRef.current = handle;
   }, []);
 
-  const handleChangesUpdated = useCallback(
-    (list: ReviseTrackedChange[], state: ReviseReviewState) => {
-      setChanges(list);
+  useEffect(() => {
+    void loadCanvasModule();
+  }, []);
+
+  // The document this selection will show, known before fetching/diffing
+  // (same format as the key the pipeline above assigns).
+  const expectedDocKey =
+    bill && selection
+      ? selection.mode === "compare"
+        ? `${bill.id}:${selection.from}..${selection.to}`
+        : selection.version
+          ? `${bill.id}:${selection.version}`
+          : ""
+      : "";
+
+  // Look up the converted-document cache right away, in parallel with the XML
+  // fetch and diff. On a hit the editor mounts immediately from the cached
+  // state; the diff still runs to fill in the outline, badges and stats.
+  const [cacheHitKey, setCacheHitKey] = useState("");
+  useEffect(() => {
+    if (!expectedDocKey) return;
+    let active = true;
+    void prefetchCachedDoc(docCacheKey(expectedDocKey)).then((state) => {
+      if (active && state) setCacheHitKey(expectedDocKey);
+    });
+    return () => {
+      active = false;
+    };
+  }, [expectedDocKey]);
+  const canMountEditor =
+    Boolean(expectedDocKey) &&
+    ((Boolean(docxBlob) && docKey === expectedDocKey) || cacheHitKey === expectedDocKey);
+
+  const handleReviewStateUpdated = useCallback(
+    (state: ReviseReviewState) => {
       setReviewState(state);
-      setEditorReadyKey(docKey);
+      setEditorReadyKey(expectedDocKey);
     },
-    [docKey],
+    [expectedDocKey],
   );
+
+  // The Changes tab's list comes from review.listChanges(), which describes
+  // every change and takes seconds on large redlines (H.R. 1 has ~12k). Fetch
+  // it once per document, only when the tab is open, after the tab paints.
+  const [changesKey, setChangesKey] = useState("");
+  useEffect(() => {
+    if (rightTab !== "changes" || !docKey || editorReadyKey !== docKey || changesKey === docKey) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const list = editorRef.current?.review.listChanges() ?? [];
+        setChanges(list);
+        setChangesKey(docKey);
+      } catch {
+        // Editor closed while switching documents; retried on next open.
+      }
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [rightTab, docKey, editorReadyKey, changesKey]);
 
   const handleSelectionUpdated = useCallback(
     (snapshot: ReviseSelectionSnapshot) => {
@@ -446,8 +530,10 @@ export const BillViewerPage: React.FC = () => {
       }
       // Fallback: if browser DOCX export hits an issue, serve the generated blob
       // directly (it contains the tracked changes, so only when they're wanted).
-      if (withRedline && docxBlob) {
-        downloadBlob(docxBlob, `${bill.congress}-${bill.type}${bill.number}-redline.docx`);
+      if (withRedline && (docxBlob || parsedBill)) {
+        // Built on demand: repeat visits open from cache and never build it.
+        const fallback = docxBlob ?? serializeBillToDocxBlob(parsedBill!);
+        downloadBlob(fallback, `${bill.congress}-${bill.type}${bill.number}-redline.docx`);
       }
     } finally {
       setExporting(null);
@@ -1017,7 +1103,7 @@ export const BillViewerPage: React.FC = () => {
                   key={format}
                   type="button"
                   className="rc-btn rc-btn-secondary rc-btn-sm"
-                  disabled={!docxBlob || exporting !== null}
+                  disabled={!parsedBill || editorReadyKey !== expectedDocKey || exporting !== null}
                   data-busy={exporting === format ? "true" : undefined}
                   aria-busy={exporting === format}
                   onClick={() => void handleExport(format)}
@@ -1202,7 +1288,7 @@ export const BillViewerPage: React.FC = () => {
                 </a>
               )}
             </div>
-          ) : loadingBill || loadingStage || !docxBlob ? (
+          ) : loadingBill || !canMountEditor ? (
             <div className="rc-loading-overlay">
               <div className="rc-spinner" />
               <span>{loadingStage || "Loading bill metadata…"}</span>
@@ -1217,14 +1303,14 @@ export const BillViewerPage: React.FC = () => {
               }
             >
               <ReviseBillCanvas
-                docKey={docKey}
-                docxBlob={docxBlob}
+                docKey={expectedDocKey}
+                docxBlob={docKey === expectedDocKey ? docxBlob : null}
                 title={bill ? `${billLabel} — ${bill.title}` : billLabel}
                 theme={theme}
                 viewMode={viewMode}
                 markupStyle={markupStyle}
                 onHandleReady={handleReady}
-                onChangesUpdated={handleChangesUpdated}
+                onReviewStateUpdated={handleReviewStateUpdated}
                 onSelectionUpdated={handleSelectionUpdated}
               />
             </Suspense>
