@@ -323,26 +323,59 @@ interface FeedSnapshot {
   refreshedAt: string;
 }
 
+/** Live build of one home feed from GovInfo / Congress.gov (plus stored history). */
+async function liveHomeFeed(
+  env: Env,
+  feed: HomeFeed,
+  ctx: BackgroundCtx,
+): Promise<{ bills: BillSummary[]; total: number }> {
+  if (feed === "noteworthy") {
+    const bills = await noteworthyBills(env);
+    return { bills, total: bills.length };
+  }
+  if (feed === "law") return recentLaws(env, FEED_SNAPSHOT_SIZE.law, 0, ctx);
+  const bills = await recentlyActiveBills(env, FEED_SNAPSHOT_SIZE.active, ctx);
+  return { bills, total: bills.length };
+}
+
+/** A home feed built from stored bills alone (no external APIs). */
+async function storedHomeFeed(
+  env: Env,
+  feed: HomeFeed,
+  limit: number,
+  offset = 0,
+): Promise<{ bills: BillSummary[]; total: number }> {
+  if (feed === "noteworthy") {
+    const stored = await getBillsByIds(
+      env.DB,
+      NOTEWORTHY_BILLS.map((b) => makeBillId(b.congress, b.type, b.number)),
+    );
+    const bills = sortByActivity([...stored.values()]);
+    return { bills: bills.slice(offset, offset + limit), total: bills.length };
+  }
+  return listRecentBills(env.DB, { filter: feed, limit, offset });
+}
+
 /**
- * Rebuilds one home feed from GovInfo / Congress.gov and stores it in D1.
- * Cron only: page loads read the stored copy and never wait on those APIs.
+ * Rebuilds one home feed and stores it in D1. Cron only: page loads read the
+ * stored copy and never wait on the external APIs. If the live build fails,
+ * the last good copy stays; with no copy yet, one is built from stored bills
+ * so page loads still never have to query the bills table themselves.
  */
 async function refreshHomeFeed(env: Env, feed: HomeFeed, ctx: BackgroundCtx): Promise<void> {
-  if (!env.CONGRESS_API_KEY) return;
-  let bills: BillSummary[];
-  let total: number;
-  if (feed === "noteworthy") {
-    bills = await noteworthyBills(env);
-    total = bills.length;
-  } else if (feed === "law") {
-    ({ bills, total } = await recentLaws(env, FEED_SNAPSHOT_SIZE.law, 0, ctx));
-  } else {
-    bills = await recentlyActiveBills(env, FEED_SNAPSHOT_SIZE.active, ctx);
-    total = bills.length;
+  let built: { bills: BillSummary[]; total: number } | null = null;
+  if (env.CONGRESS_API_KEY) {
+    try {
+      built = await liveHomeFeed(env, feed, ctx);
+    } catch (err) {
+      console.error(`Live home feed build failed (${feed}):`, err);
+    }
   }
-  // Keep the last good copy rather than replacing it with an empty list.
-  if (bills.length === 0) return;
-  const snapshot: FeedSnapshot = { bills, total, refreshedAt: new Date().toISOString() };
+  if (!built || built.bills.length === 0) {
+    if (await getSyncState(env.DB, feedSnapshotKey(feed))) return;
+    built = await storedHomeFeed(env, feed, FEED_SNAPSHOT_SIZE[feed]);
+  }
+  const snapshot: FeedSnapshot = { ...built, refreshedAt: new Date().toISOString() };
   await setSyncState(env.DB, feedSnapshotKey(feed), JSON.stringify(snapshot));
 }
 
@@ -386,18 +419,9 @@ async function homeFeed(
     }
   }
 
-  if (feed === "noteworthy") {
-    const stored = await getBillsByIds(
-      env.DB,
-      NOTEWORTHY_BILLS.map((b) => makeBillId(b.congress, b.type, b.number)),
-    );
-    const bills = sortByActivity([...stored.values()]);
-    return { bills: bills.slice(offset, offset + limit), syncedAt: null, total: bills.length, source: "d1", feed };
-  }
-
-  const { bills, total } = await listRecentBills(env.DB, { filter: feed, limit, offset });
-  const syncedAt = await getSyncState(env.DB, "last_sync_at");
-  return { bills, syncedAt, total, source: "d1", feed };
+  // Only until the cron has stored this feed once.
+  const { bills, total } = await storedHomeFeed(env, feed, limit, offset);
+  return { bills, syncedAt: null, total, source: "d1", feed };
 }
 
 function parseHomeFeed(raw: string | undefined): HomeFeed {

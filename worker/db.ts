@@ -75,6 +75,12 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       )
     `),
   ]);
+  // Indexes for the activity-ordered lists (see migrations/0003). Without them
+  // every list query scans the whole bills table.
+  await db.batch([
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_bills_activity_date ON bills (${ACTIVITY_DATE_SQL})`),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_bills_latest_action ON bills (latest_action_date)"),
+  ]);
   // Columns added after the initial schema (see migrations/). ALTER fails once
   // the column exists, which is the normal case after the first run.
   try {
@@ -254,6 +260,10 @@ export async function listRecentBills(
       `${ACTIVITY_DATE_SQL} >= date('now', '-${RECENT_ACTIVITY_DAYS} days')`,
       "(version_count >= 2 OR has_markup_version = 1)",
     );
+  } else if (filter === "all") {
+    // Sitemap: order by the indexed activity date alone so SQLite reads just
+    // the first `limit` rows of the index instead of sorting the whole table.
+    orderBy = `${ACTIVITY_DATE_SQL} DESC`;
   } else if (filter === "law") {
     // Signed into law during the current or previous Congress, newest first.
     conditions.push(
