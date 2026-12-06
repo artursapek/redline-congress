@@ -33,6 +33,7 @@ import {
   getSyncState,
   listRecentBills,
   searchLocalBills,
+  setSyncState,
   upsertBill,
 } from "./db";
 import type { Env } from "./env";
@@ -253,12 +254,18 @@ async function noteworthyBills(env: Env): Promise<BillSummary[]> {
       getOrLazyLoadBill(env, b.congress, b.type, b.number).catch(() => null),
     ),
   );
+  return sortByActivity(
+    loaded
+      .filter((b): b is BillDetail => b !== null)
+      .map(({ summaryText: _s, ...summary }) => summary),
+  );
+}
+
+/** Most recently active first (latest text version or action). */
+function sortByActivity(bills: BillSummary[]): BillSummary[] {
   const activity = (b: BillSummary) =>
     [b.latestActionDate, b.latestVersionDate].filter(Boolean).sort().pop() ?? "";
-  return loaded
-    .filter((b): b is BillDetail => b !== null)
-    .map(({ summaryText: _s, ...summary }) => summary)
-    .sort((a, b) => activity(b).localeCompare(activity(a)));
+  return bills.sort((a, b) => activity(b).localeCompare(activity(a)));
 }
 
 /**
@@ -269,33 +276,10 @@ async function noteworthyBills(env: Env): Promise<BillSummary[]> {
 const NOT_ACTIVE_STAGES = new Set(["ih", "is", "ihr", "isr", "ash", "rch", "rcs", "ats", "ath"]);
 
 /**
- * JSON-serializable result cached in the Workers Cache API for `ttlSeconds`.
- * Used for GovInfo searches, which are POSTs and so skip Cloudflare's fetch cache.
- */
-async function cachedJson<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
-  const cache = (globalThis as unknown as { caches?: { default?: Cache } }).caches?.default;
-  const req = new Request(`https://cache.redlinecongress.internal/${encodeURIComponent(key)}`);
-  if (cache) {
-    const hit = await cache.match(req);
-    if (hit) return (await hit.json()) as T;
-  }
-  const value = await load();
-  if (cache) {
-    await cache.put(
-      req,
-      new Response(JSON.stringify(value), {
-        headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttlSeconds}` },
-      }),
-    );
-  }
-  return value;
-}
-
-/**
  * "Recently active": bills whose newest published text is past introduction
  * (reported, passed, amended, enrolled…), newest first, straight from GovInfo.
- * Doesn't depend on what the sync job happened to store, so it's complete
- * everywhere (including local dev, where the cron never runs).
+ * Doesn't depend on what the sync job happened to store. Called from the
+ * cron (refreshHomeFeed), never while serving a page.
  */
 async function recentlyActiveBills(
   env: Env,
@@ -303,67 +287,115 @@ async function recentlyActiveBills(
   ctx?: BackgroundCtx,
 ): Promise<BillSummary[]> {
   const apiKey = env.CONGRESS_API_KEY!;
-  const listed = await cachedJson(`recently-active:v2:${CURRENT_CONGRESS}:${limit}`, 300, async () => {
-    const out: BillSummary[] = [];
-    const seen = new Set<string>();
-    let after: string | null = null;
-    // A batch of 100 text versions usually holds ~25–40 that are past introduction.
-    for (let batch = 0; batch < 4 && out.length < limit; batch++) {
-      const page = await fetchRecentlyPublishedBills(CURRENT_CONGRESS, null, after, apiKey, 100);
-      for (const b of page.bills) {
-        if (seen.has(b.id) || NOT_ACTIVE_STAGES.has(b.latestVersionCode ?? "")) continue;
-        seen.add(b.id);
-        out.push(b);
-      }
-      if (!page.nextAfter) break;
-      after = page.nextAfter;
+  const out: BillSummary[] = [];
+  const seen = new Set<string>();
+  let after: string | null = null;
+  // A batch of 100 text versions usually holds ~25–40 that are past introduction.
+  for (let batch = 0; batch < 4 && out.length < limit; batch++) {
+    const page = await fetchRecentlyPublishedBills(
+      CURRENT_CONGRESS,
+      null,
+      after,
+      apiKey,
+      100,
+      // Cron only, so it can outwait a slow GovInfo.
+      45_000,
+    );
+    for (const b of page.bills) {
+      if (seen.has(b.id) || NOT_ACTIVE_STAGES.has(b.latestVersionCode ?? "")) continue;
+      seen.add(b.id);
+      out.push(b);
     }
-    return out.slice(0, limit);
-  });
-  return mergeStoredHistory(env, listed, ctx, 10);
+    if (!page.nextAfter) break;
+    after = page.nextAfter;
+  }
+  return mergeStoredHistory(env, out.slice(0, limit), ctx, 10);
 }
 
-/** One homepage feed tab's bills (shared by the API and server rendering). */
+/** Most bills kept per stored home feed (the client asks for 30). */
+const FEED_SNAPSHOT_SIZE: Record<HomeFeed, number> = { active: 60, law: 100, noteworthy: 100 };
+
+const feedSnapshotKey = (feed: HomeFeed) => `home_feed:${feed}`;
+
+interface FeedSnapshot {
+  bills: BillSummary[];
+  total: number;
+  refreshedAt: string;
+}
+
+/**
+ * Rebuilds one home feed from GovInfo / Congress.gov and stores it in D1.
+ * Cron only: page loads read the stored copy and never wait on those APIs.
+ */
+async function refreshHomeFeed(env: Env, feed: HomeFeed, ctx: BackgroundCtx): Promise<void> {
+  if (!env.CONGRESS_API_KEY) return;
+  let bills: BillSummary[];
+  let total: number;
+  if (feed === "noteworthy") {
+    bills = await noteworthyBills(env);
+    total = bills.length;
+  } else if (feed === "law") {
+    ({ bills, total } = await recentLaws(env, FEED_SNAPSHOT_SIZE.law, 0, ctx));
+  } else {
+    bills = await recentlyActiveBills(env, FEED_SNAPSHOT_SIZE.active, ctx);
+    total = bills.length;
+  }
+  // Keep the last good copy rather than replacing it with an empty list.
+  if (bills.length === 0) return;
+  const snapshot: FeedSnapshot = { bills, total, refreshedAt: new Date().toISOString() };
+  await setSyncState(env.DB, feedSnapshotKey(feed), JSON.stringify(snapshot));
+}
+
+async function refreshHomeFeeds(env: Env, ctx: BackgroundCtx): Promise<void> {
+  const feeds: HomeFeed[] = ["active", "law", "noteworthy"];
+  const results = await Promise.allSettled(feeds.map((f) => refreshHomeFeed(env, f, ctx)));
+  results.forEach((r, i) => {
+    if (r.status === "rejected") console.error(`Home feed refresh failed (${feeds[i]}):`, r.reason);
+  });
+}
+
+/**
+ * One homepage feed tab's bills (shared by the API and server rendering).
+ * Reads D1 only: the cron-refreshed snapshot, or a plain D1 query until the
+ * first refresh has run.
+ */
 async function homeFeed(
   env: Env,
   feed: HomeFeed,
-  ctx?: BackgroundCtx,
   limit = 30,
   offset = 0,
 ): Promise<RecentBillsResponse> {
-  if (feed === "noteworthy") {
-    const bills = await noteworthyBills(env);
-    return { bills, syncedAt: null, total: bills.length, source: "live", feed };
-  }
+  limit = Math.min(Math.max(Number.isFinite(limit) ? limit : 30, 1), 100);
+  offset = Math.max(Number.isFinite(offset) ? offset : 0, 0);
 
-  if (feed === "law" && env.CONGRESS_API_KEY) {
+  const raw = await getSyncState(env.DB, feedSnapshotKey(feed));
+  if (raw) {
     try {
-      const laws = await recentLaws(env, Math.min(Math.max(limit, 1), 100), Math.max(offset, 0), ctx);
-      return { bills: laws.bills, syncedAt: null, total: laws.total, source: "live", feed };
-    } catch (err) {
-      console.error("Congress.gov law list failed, using D1:", err);
-    }
-  }
-
-  if (feed === "active" && env.CONGRESS_API_KEY && offset === 0) {
-    try {
-      const bills = await recentlyActiveBills(env, Math.min(Math.max(limit, 1), 60), ctx);
-      if (bills.length > 0) {
-        return { bills, syncedAt: null, total: bills.length, source: "live", feed };
+      const snap = JSON.parse(raw) as FeedSnapshot;
+      if (offset + limit <= snap.bills.length || snap.bills.length >= snap.total) {
+        return {
+          bills: snap.bills.slice(offset, offset + limit),
+          syncedAt: snap.refreshedAt,
+          total: snap.total,
+          source: "d1",
+          feed,
+        };
       }
     } catch (err) {
-      console.error("GovInfo recently-active list failed, using D1:", err);
+      console.error(`Bad stored home feed (${feed}):`, err);
     }
   }
 
-  let { bills, total } = await listRecentBills(env.DB, { filter: feed, limit, offset });
-
-  // Cold-start bootstrap: if D1 has no bills yet, hydrate an initial batch right away.
-  if (total === 0 && feed === "active" && env.CONGRESS_API_KEY) {
-    await syncRecentBills(env, { maxHydrate: 8, includeSeeds: true });
-    ({ bills, total } = await listRecentBills(env.DB, { filter: feed, limit, offset }));
+  if (feed === "noteworthy") {
+    const stored = await getBillsByIds(
+      env.DB,
+      NOTEWORTHY_BILLS.map((b) => makeBillId(b.congress, b.type, b.number)),
+    );
+    const bills = sortByActivity([...stored.values()]);
+    return { bills: bills.slice(offset, offset + limit), syncedAt: null, total: bills.length, source: "d1", feed };
   }
 
+  const { bills, total } = await listRecentBills(env.DB, { filter: feed, limit, offset });
   const syncedAt = await getSyncState(env.DB, "last_sync_at");
   return { bills, syncedAt, total, source: "d1", feed };
 }
@@ -377,7 +409,6 @@ app.get("/api/bills/recent", async (c) => {
   const payload = await homeFeed(
     c.env,
     feed,
-    c.executionCtx,
     Number(c.req.query("limit") ?? 30),
     Number(c.req.query("offset") ?? 0),
   );
@@ -639,7 +670,7 @@ for (const [path, feed] of Object.entries(HOME_FEED_PATHS)) {
     const origin = new URL(c.req.url).origin;
     const [template, payload] = await Promise.all([
       fetchIndexTemplate(c.env, c.req.url),
-      homeFeed(c.env, feed, c.executionCtx),
+      homeFeed(c.env, feed),
     ]);
     const html = renderHomeSsr(template, origin, path, payload);
     return new Response(html, {
@@ -747,6 +778,7 @@ export default {
     ctx: ExecutionContext,
   ) {
     ctx.waitUntil(syncRecentBills(env, { maxHydrate: 10, includeSeeds: false }));
+    ctx.waitUntil(refreshHomeFeeds(env, ctx));
     ctx.waitUntil(
       syncRecentLaws(env, { maxHydrate: 6 }).catch((err) =>
         console.error("Law sync failed:", err),

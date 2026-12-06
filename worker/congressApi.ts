@@ -257,6 +257,7 @@ export async function fetchRecentlyPublishedBills(
   after: string | null,
   apiKey: string,
   batchSize = 50,
+  timeoutMs = 10000,
 ): Promise<{ bills: BillSummary[]; nextAfter: string | null }> {
   const res = await fetchWithTimeout(
     `${GOVINFO_BASE}/search?api_key=${encodeURIComponent(apiKey)}`,
@@ -270,7 +271,7 @@ export async function fetchRecentlyPublishedBills(
         offsetMark: after || "*",
       }),
     },
-    10000,
+    timeoutMs,
   );
   if (!res.ok) throw new Error(`GovInfo search API returned ${res.status}`);
   const data = (await res.json()) as {
